@@ -4,9 +4,23 @@
 #   .\checkup.ps1 -Fix -Yes       fix without asking
 #   .\checkup.ps1 -OpenSignOut    open the "sign out everywhere" pages of sites you have saved logins for
 #   .\checkup.ps1 -Days 30        how far back to look (default 90)
-param([switch]$Fix, [switch]$Yes, [switch]$OpenSignOut, [int]$Days = 90)
+#   .\checkup.ps1 -Done 3,4       mark findings [3] and [4] of the last report as handled; they stop showing
+#                                 (undo by deleting the line from done.txt)
+param([switch]$Fix, [switch]$Yes, [switch]$OpenSignOut, [int]$Days = 90, [string[]]$Done)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
+
+$doneFile = Join-Path $PSScriptRoot 'done.txt'
+$lastFile = Join-Path $PSScriptRoot 'checkup-last.txt'   # titles of the last report's open findings, in order
+if ($Done) {
+    $last = @(Get-Content $lastFile -ErrorAction SilentlyContinue)
+    foreach ($d in ($Done -join ',') -split '[,\s]+' | Where-Object { $_ }) {   # 'powershell -File' passes 3,4 as one string
+        $i = [int]$d - 1
+        if ($i -ge 0 -and $i -lt $last.Count) { Add-Content $doneFile $last[$i]; "Marked as handled: [$d] $($last[$i])" }
+        else { "No finding [$d] in the last report." }
+    }
+    ''
+}
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($Fix -and -not $admin) {
@@ -39,15 +53,20 @@ if (-not $st) {
 }
 
 # Detections: password stealers and trojans are red; piracy tools and adware amber.
+# Status 2/3/4/6 = cleaned/quarantined/removed/blocked: only stealers stay listed then, since the theft already happened.
 $threats = @{}; Get-MpThreat -ErrorAction SilentlyContinue | ForEach-Object { $threats[$_.ThreatID] = $_.ThreatName }
+$cleaned = 0
 Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -gt $since } | Group-Object ThreatID | ForEach-Object {
     $name  = $threats[[long]$_.Name]
     $first = ($_.Group | Sort-Object InitialDetectionTime | Select-Object -First 1)
+    $gone  = ($_.Group | Sort-Object LastThreatStatusChangeTime | Select-Object -Last 1).ThreatStatusID -in 2, 3, 4, 6
     $where = ($_.Group.Resources | Select-Object -Unique) -join '; '
     if ($where -match '^rootcert:') { return }   # Defender's 2026 DigiCert root-certificate false positive
     $when  = $first.InitialDetectionTime.ToString('yyyy-MM-dd')
     if ($name -match 'PWS|Stealer|Trojan|Backdoor|Spy|RAT|Ransom|Infostealer|Lumma|Redline|Vidar|Raccoon') {
-        Add-Finding RED "Defender caught $name on $when" "Where: $where. A password stealer runs once and uploads browser data before it's caught." $stealerTodo
+        Add-Finding RED "Defender caught $name on $when" "Where: $where.$(if ($gone) { ' Defender removed it, but' } else { ' It may still be active:' }) a password stealer runs once and uploads browser data before it's caught." $stealerTodo
+    } elseif ($gone) {
+        $cleaned++
     } elseif ($name -match 'HackTool|AutoKMS|KMS|Crack|Keygen') {
         Add-Finding AMBER "Piracy tool detected: $name ($when)" "Where: $where. Pirated tools are the most common way malware gets in." 'Uninstall pirated software and activators; use genuine licences or free alternatives.'
     } else {
@@ -122,6 +141,11 @@ Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'D
     if ($cmd -match $sneaky -or ($exe -match $userWritable -and (Test-Path $exe) -and -not (Get-Who $_.TaskName $exe).Signed)) {
         $tp = $_.TaskPath; $tn = $_.TaskName
         Add-Finding RED "Suspicious scheduled task: $tp$tn" "Runs: $cmd" 'Disable it unless you recognise it (disabling is reversible).' ([scriptblock]::Create("Disable-ScheduledTask -TaskPath '$tp' -TaskName '$($tn -replace "'", "''")' | Out-Null"))
+    } elseif ($a.Arguments -match '(?i)([a-z]:\\[^"]+?\.(ps1|bat|cmd|vbs|js|py))' -and ($sf = $Matches[1]) -match '(?i)\\(Users|ProgramData|Temp)\\') {
+        # A signed Microsoft program (powershell, cmd, wscript) running a script from a user folder: the signature check alone misses it.
+        $tp = $_.TaskPath; $tn = $_.TaskName
+        $peek = if (Test-Path $sf) { ((Get-Content $sf -TotalCount 3) -join ' | ') -replace '\s+', ' ' } else { 'script file is missing' }
+        Add-Finding AMBER "Scheduled task runs a script from a user folder: $tp$tn" "Script: $sf. Starts with: $($peek.Substring(0, [Math]::Min(160, $peek.Length)))" 'Fine if you set it up yourself (mark it with -Done); otherwise open the script and disable the task.' ([scriptblock]::Create("Disable-ScheduledTask -TaskPath '$tp' -TaskName '$($tn -replace "'", "''")' | Out-Null"))
     }
 }
 
@@ -136,6 +160,30 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object Execu
         Add-Finding AMBER "Unverified program running from a user folder: $name" "From: $path" 'If you do not recognise it, end it in Task Manager and scan the file with Defender (right-click > Scan).'
     }
 }
+
+# New services: malware and RATs install one to start as SYSTEM.
+Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7045; StartTime = $since } -ErrorAction SilentlyContinue | ForEach-Object {
+    $svc = $_.Properties[0].Value; $img = "$($_.Properties[1].Value)"
+    $exe = ($img -replace '^\\\?\?\\', '' -replace '^\\SystemRoot', $env:SystemRoot -replace '^(?i)system32', "$env:SystemRoot\System32")
+    $exe = if ($exe -match '^"?([^"]+?\.(exe|sys|dll))') { [Environment]::ExpandEnvironmentVariables($Matches[1]) } else { '' }
+    $when = $_.TimeCreated.ToString('yyyy-MM-dd HH:mm')
+    if ($img -match $sneaky -or $img -match '(?i)\b(cmd|powershell|pwsh)(\.exe)?\b.*(/c|-c|-command|-e)\s') {
+        Add-Finding RED "A service runs a script: $svc ($when)" "Command: $img. Malware installs services like this to run as SYSTEM." 'Run an offline scan (Start-MpWDOScan) and look up the service name.'
+    } elseif ($exe -and (Test-Path $exe) -and -not (Get-Who $svc $exe).Signed) {
+        Add-Finding AMBER "New unverified service: $svc ($when)" "Runs: $exe. Its maker is not verified." 'If you did not install something that needs it, scan the file with Defender (right-click > Scan) and stop the service.'
+    }
+}
+
+# Programs that accept connections from the network (remote control, backdoors).
+Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in '0.0.0.0', '::' } |
+    Group-Object OwningProcess | ForEach-Object {
+        $p = Get-Process -Id $_.Name -ErrorAction SilentlyContinue
+        if (-not $p.Path) { return }   # System, svchost and other protected processes
+        $ports = ($_.Group.LocalPort | Sort-Object -Unique) -join ', '
+        if ($p.Name -match $remoteTools -or -not (Get-Who $p.Name $p.Path).Signed) {
+            Add-Finding AMBER "$($p.Name) accepts connections from the network (port $ports)" "From: $($p.Path). Anyone on your Wi-Fi, or the internet if forwarded, can try to connect." 'Uninstall or close it unless you use it to share with another device.'
+        }
+    }
 
 # ---- 6. Network and browser tampering ------------------------------------
 $inet = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
@@ -204,29 +252,43 @@ if ($sites.Count) {
 }
 
 # ---- Report ------------------------------------------------------------------
-$order  = @{ RED = 0; AMBER = 1 }
-$sorted = $findings | Sort-Object { $order[$_.Level] }
-$red    = @($findings | Where-Object Level -eq 'RED').Count
-$amber  = @($findings | Where-Object Level -eq 'AMBER').Count
+$doneList = @(Get-Content $doneFile -ErrorAction SilentlyContinue)
+$prevList = @(Get-Content $lastFile -ErrorAction SilentlyContinue)
+$handled  = @($findings | Where-Object { $doneList -contains $_.Title })
+$order    = @{ RED = 0; AMBER = 1 }
+$sorted   = @($findings | Where-Object { $doneList -notcontains $_.Title } | Sort-Object { $order[$_.Level] }, Title)   # stable order, so -Done numbers stay put
+$red      = @($sorted | Where-Object Level -eq 'RED').Count
+$amber    = @($sorted | Where-Object Level -eq 'AMBER').Count
+$sorted.Title | Set-Content $lastFile   # numbering for -Done
 $verdict = if ($red) { "HIGH RISK: $red serious finding(s). Act on the red items now." }
            elseif ($amber) { "SOME RISK: $amber thing(s) to look at, nothing clearly malicious." }
            else { 'NO SIGNS OF COMPROMISE found in what this checkup can see.' }
 
-$report = @("NetWatch checkup - $(Get-Date -Format 'yyyy-MM-dd HH:mm') - last $Days days$(if (-not $admin) { ' (not admin)' })", $verdict, '')
+$report = @("NetWatch checkup - $(Get-Date -Format 'yyyy-MM-dd HH:mm') - last $Days days$(if (-not $admin) { ' (not admin)' })", $verdict)
+if ($prevList) {
+    $fixedNow = @($prevList | Where-Object { $findings.Title -notcontains $_ }).Count
+    $newNow   = @($sorted | Where-Object { $prevList -notcontains $_.Title }).Count
+    $report += "Since last checkup: $newNow new, $fixedNow fixed."
+}
+if ($handled.Count) { $report += "$($handled.Count) finding(s) you marked as handled are hidden (see done.txt)." }
+if ($cleaned) { $report += "Defender already removed $cleaned other threat(s); nothing left to do for those." }
+$report += ''
 $n = 0
 foreach ($f in $sorted) {
     $n++
-    $report += "[$n] $($f.Level): $($f.Title)"
+    $isNew = if ($prevList -and $prevList -notcontains $f.Title) { ' (NEW)' } else { '' }
+    $report += "[$n] $($f.Level)$isNew`: $($f.Title)"
     $report += "    $($f.Detail)"
     $report += "    What to do: $($f.Todo)$(if ($f.FixIt) { '  (fixable with -Fix)' })"
     $report += ''
 }
 if ($red) { $report += 'Change passwords from a device you trust, starting with email, then banking, then everything else.' }
+if ($sorted) { $report += 'Dealt with one? Mark it so it stops showing:  .\checkup.ps1 -Done 1,2' }
 if (-not $admin) { $report += 'Tip: run from an admin PowerShell to also check Defender exclusions.' }
 $report | Set-Content (Join-Path $PSScriptRoot 'checkup-report.txt')
 
 foreach ($line in $report) {
-    $color = if ($line -match '^\[\d+\] RED|^HIGH') { 'Red' } elseif ($line -match '^\[\d+\] AMBER|^SOME') { 'Yellow' } elseif ($line -match '^NO SIGNS') { 'Green' } else { 'Gray' }
+    $color = if ($line -match '^\[\d+\] RED|^HIGH') { 'Red' } elseif ($line -match '^\[\d+\] AMBER|^SOME') { 'Yellow' } elseif ($line -match '^Since last') { 'Cyan' } elseif ($line -match '^NO SIGNS') { 'Green' } else { 'Gray' }
     Write-Host $line -ForegroundColor $color
 }
 Write-Host "Saved to $(Join-Path $PSScriptRoot 'checkup-report.txt')"

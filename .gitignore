@@ -4,3 +4,5 @@ lastrun.txt
 config.json
 checkup-report.txt
 *.bak*
+done.txt
+checkup-last.txt

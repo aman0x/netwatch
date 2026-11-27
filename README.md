@@ -11,6 +11,7 @@ Built after a real incident. A fake game installer ran once, stole every saved b
 | `checkup.ps1` | **Am I already hacked?** A one-off scan with a red/amber/green report and a "what to do" for every finding |
 | `checkup.ps1 -Fix` | Undoes what can safely be undone, asking before each change |
 | `checkup.ps1 -OpenSignOut` | Opens the "sign out everywhere" page of every site you have saved logins for |
+| `checkup.ps1 -Done 1,3` | Marks findings as handled, so each run shows only what's left |
 | `install.ps1` | Sets up **NetWatch**, a hidden watchdog that alerts you before the next infection |
 | `harden-defender.ps1` | Turns on Microsoft Defender protections that home PCs leave off |
 
@@ -39,6 +40,9 @@ For a fuller scan that also checks Defender exclusions, run it from an **admin**
 | Hijacks: debugger and DLL injection keys, changed sign-in shell, hidden WMI autostarts | Ways malware survives a reboot |
 | Suspicious startup entries and scheduled tasks (encoded PowerShell, scripts, unsigned programs in user folders) | Same |
 | Remote-control tools (AnyDesk, TeamViewer, …) and known RATs or crypto-miners running | Someone else may be in control |
+| Scheduled tasks where PowerShell, cmd or wscript runs a script from a user folder (the program is signed, the script isn't) | Malware hides behind trusted Windows programs to pass signature checks |
+| New services that run scripts or unverified programs | Malware installs a service to run as SYSTEM on every boot |
+| Unverified programs accepting connections from the network | Backdoors and remote tools wait for someone to connect in |
 | Unverified programs running from user folders | Same |
 | Web proxy, hosts-file redirects, force-installed browser extensions | Ways to read your traffic or fake login pages |
 | How many sites your browsers store passwords for | What a stealer would have taken |
@@ -47,6 +51,8 @@ Example report:
 
 ```text
 SOME RISK: 3 thing(s) to look at, nothing clearly malicious.
+Since last checkup: 1 new, 2 fixed.
+Defender already removed 2 other threat(s); nothing left to do for those.
 
 [1] AMBER: You ran a downloaded installer: Setup.exe (2026-01-12 21:07)
     Path: E:\Some_Game_Archive_full\Setup.exe. The file is gone now (stealers often delete themselves), so its maker cannot be checked.
@@ -66,6 +72,7 @@ SOME RISK: 3 thing(s) to look at, nothing clearly malicious.
 3. **Do your email first.** Whoever controls your email can reset every other password.
 4. **Stop saving passwords in the browser.** Move them to a password manager, then delete them from the browser and from passwords.google.com.
 5. **Rule out hidden rootkits:** run a Defender offline scan from an admin PowerShell with `Start-MpWDOScan`.
+6. **Tick things off:** once you've dealt with a finding, run `.\checkup.ps1 -Done 2` (use its number). It stops showing, and each run starts with "Since last checkup: 1 new, 2 fixed", so you can see your progress and spot anything new. Threats Defender has already removed are only counted, not listed, except password stealers, because the theft already happened. To show a handled finding again, delete its line from `done.txt`.
 
 ## NetWatch: get warned next time
 
@@ -161,6 +168,8 @@ Undo it any time with `.\harden-defender.ps1 -Undo`.
 | --- | --- |
 | `checkup.ps1` | One-off "am I hacked?" scan, fixes, and sign-out pages |
 | `checkup-report.txt` | The last checkup's report |
+| `done.txt` | Findings you marked as handled with `-Done` |
+| `checkup-last.txt` | The last report's findings, used for `-Done` numbers and "since last checkup" |
 | `netwatch.ps1` | The watchdog check |
 | `install.ps1` | Setup wizard and scheduled task for the watchdog |
 | `common.ps1` | Shared helper: who made a program, and is it verified |
